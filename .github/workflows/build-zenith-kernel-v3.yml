@@ -2,6 +2,11 @@ name: Build Zenith 6.9 Kernel with KernelSU Next + Arvox AX900 + 15 Bliss extern
 
 on:
   workflow_dispatch:
+    inputs:
+      source_only:
+        description: "Verify external source checkout only (skip kernel compilation)"
+        type: boolean
+        default: false
   push:
     branches:
       - main
@@ -25,7 +30,7 @@ jobs:
       DEBIAN_FRONTEND: noninteractive
       ZENITH_LLVM: /usr/lib/llvm-19/bin/
       LIBCLANG_PATH: /usr/lib/llvm-19/lib
-      WORKFLOW_REVISION: "2026-12-23-v18-bliss-external-source-fix"
+      WORKFLOW_REVISION: "2026-12-23-v19-gitlink-validation-fix"
       KERNEL_REPO: https://github.com/android-generic/kernel-zenith.git
       KERNEL_BRANCH: "6.9"
       KERNEL_COMMIT: "12777f26667d321594dc60d2c1814d8ec9152dea"
@@ -40,8 +45,8 @@ jobs:
       BLISS_EXT_REPO: https://github.com/android-generic/external_kernel-drivers.git
       # The Typhoon manifest uses 6.6 for external drivers; kernel itself stays 6.9.
       BLISS_EXT_BRANCH: "6.6"
-      # Optional: pin a known complete collection commit instead of the branch tip.
-      BLISS_EXT_REF: ""
+      # Pin the collection observed in V18; it has the ten required entries.
+      BLISS_EXT_REF: "ca5f05319a4fac195d463044ece343305b9c44b9"
       BLISS_EXT_DIR: ${{ github.workspace }}/bliss-external-drivers
       BLISS_EXT_STAGE: ${{ github.workspace }}/bliss-external-staging
       ARVOX_BUNDLE_DIR: ${{ github.workspace }}/arvox-ax900-bundle
@@ -1040,50 +1045,78 @@ jobs:
           set -euo pipefail
           mkdir -p "$LOG_DIR" "$BLISS_EXT_STAGE"
           exec > >(tee "$LOG_DIR/bliss-external-source.log") 2>&1
-          # The current Typhoon manifest points to the 6.6 driver collection.
-          # Its gitmodules includes the four Realtek groups removed from zenith.
-          # Resolve its tip once and then use only its pinned submodule commits.
-          git clone --no-single-branch --branch "$BLISS_EXT_BRANCH" "$BLISS_EXT_REPO" "$BLISS_EXT_DIR"
+          # Pin the collection actually observed in the V18 runner log.
+          git clone --no-checkout --branch "$BLISS_EXT_BRANCH" "$BLISS_EXT_REPO" "$BLISS_EXT_DIR"
           cd "$BLISS_EXT_DIR"
-          groups=(acpi_call bcm2079x_i2c_mod broadcom-wl openrazer rtl8812au rtl8821au rtl8821ce rtl8821cu rtl88x2bu tp_smapi)
-          if [ -n "$BLISS_EXT_REF" ]; then
-            selected="$(git rev-parse --verify "$BLISS_EXT_REF^{commit}")"
-          else
-            selected="$(git rev-parse --verify "origin/$BLISS_EXT_BRANCH^{commit}")"
-          fi
+          selected="$(git rev-parse --verify "$BLISS_EXT_REF^{commit}")"
+          git checkout --detach "$selected"
           echo "Selected collection: $selected (branch $BLISS_EXT_BRANCH)"
           git ls-tree --name-only "$selected"
-          missing=0
+          groups=(acpi_call bcm2079x_i2c_mod broadcom-wl openrazer rtl8812au rtl8821au rtl8821ce rtl8821cu rtl88x2bu tp_smapi)
+          submodules=()
+          # A gitlink's commit object lives in the SUBMODULE, not this repo.
+          # cat-file -e on the parent repository is therefore NOT a valid test.
           for group in "${groups[@]}"; do
-            if ! git cat-file -e "$selected:$group" 2>/dev/null; then
-              echo "Missing required source group: $group" >&2
-              missing=1
+            entry="$(git ls-tree "$selected" -- "$group")"
+            if [ -z "$entry" ]; then
+              echo "Missing required source group: $group" >&2; exit 1
             fi
+            read -r mode kind oid path <<< "$entry"
+            test "$path" = "$group"
+            case "$mode:$kind" in
+              160000:commit)
+                test "$(git config -f .gitmodules --get "submodule.$group.path")" = "$group"
+                test -n "$(git config -f .gitmodules --get "submodule.$group.url")"
+                submodules+=("$group") ;;
+              040000:tree) ;;
+              *) echo "Unexpected tree entry: $entry" >&2; exit 1 ;;
+            esac
+            printf 'Validated tree entry: %s %s %s\n' "$mode" "$oid" "$group"
           done
-          [ "$missing" -eq 0 ] || { echo 'External collection is incomplete; stopping before kernel compilation.' >&2; exit 1; }
-          git checkout --detach "$selected"
+          # Fetch the exact gitlinks, never --remote. Retry only network checkout.
+          git submodule sync --recursive
+          if [ "${#submodules[@]}" -gt 0 ]; then
+            for attempt in 1 2 3; do
+              if git submodule update --init --recursive --checkout --jobs 4 -- "${submodules[@]}"; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then exit 1; fi
+              sleep $((attempt * 5))
+            done
+          fi
           for group in "${groups[@]}"; do
-            if [ "$(git ls-tree "$selected" -- "$group" | awk '{print $1}')" = 160000 ]; then
-              git submodule update --init --recursive -- "$group"
+            entry="$(git ls-tree "$selected" -- "$group")"
+            read -r mode kind oid path <<< "$entry"
+            if [ "$mode" = 160000 ]; then
+              actual="$(git -C "$group" rev-parse --verify HEAD)"
+              if [ "$actual" != "$oid" ]; then
+                echo "Gitlink checkout mismatch: $group expected $oid got $actual" >&2; exit 1
+              fi
             fi
+            kdir="$BLISS_EXT_DIR/$group"
+            [ "$group" != openrazer ] || kdir="$kdir/openrazer"
+            if [ ! -s "$kdir/Makefile" ] && [ ! -s "$kdir/Kbuild" ]; then
+              echo "Missing Kbuild source: $kdir" >&2; exit 1
+            fi
+            if ! find "$kdir" -type f -name '*.c' -print -quit | grep -q .; then
+              echo "No C source found: $kdir" >&2; exit 1
+            fi
+            echo "Source checkout verified: $group"
           done
-          # Record pinned gitlinks, including nested submodules, for reproducibility.
           {
             git show -s --format='Collection commit: %H%nCollection date: %cI' HEAD
             git ls-tree HEAD -- "${groups[@]}"
-            git submodule status --recursive
+            git submodule status --recursive -- "${submodules[@]}"
           } | tee "$BLISS_EXT_STAGE/source-commits.txt"
-          for group in "${groups[@]}"; do
-            kdir="$BLISS_EXT_DIR/$group"
-            [ "$group" != openrazer ] || kdir="$kdir/openrazer"
-            if [ ! -f "$kdir/Makefile" ] && [ ! -f "$kdir/Kbuild" ]; then
-              echo "Missing Kbuild source: $kdir" >&2; exit 1
-            fi
-          done
-          # Check out only the selected collection gitlinks, never use --remote to move them.
+          # '-' means uninitialized, '+' means a different commit, 'U' means conflict.
+          if git submodule status --recursive -- "${submodules[@]}" | grep -E '^[-+U]' ; then
+            echo 'Required submodule checkout is incomplete or mismatched.' >&2; exit 1
+          fi
           echo "BLISS_EXT_COMMIT=$selected" >> "$GITHUB_ENV"
+          echo 'All ten required source groups verified; nine gitlinks and one source tree expected for pinned collection.'
 
       - name: Clone pinned Zenith kernel revision
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euxo pipefail
@@ -1099,6 +1132,7 @@ jobs:
           git -C "$KERNEL_DIR" log -1 --oneline
 
       - name: Remove old KernelSU tree and integration
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euxo pipefail
@@ -1133,6 +1167,7 @@ jobs:
           test ! -e drivers/kernelsu
 
       - name: Clone latest KernelSU Next dev revision
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1153,6 +1188,7 @@ jobs:
           grep -Fq 'patch_abs_jump("x64_sys_call"' KernelSU-Next/kernel/hook/x86_64/syscall_hook.c
 
       - name: Clone pinned AIC8800D80 source for Arvox AX900
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euxo pipefail
@@ -1179,6 +1215,7 @@ jobs:
           git -C "$AIC_DIR" log -1 --oneline
 
       - name: Apply audited AIC8800D80 warning and safety fixes
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euxo pipefail
@@ -1348,6 +1385,7 @@ jobs:
             drivers/aic8800/aic8800_fdrv/aicwf_usb.c
 
       - name: Create and unit-test path-agnostic Arvox packager
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euxo pipefail
@@ -1576,6 +1614,7 @@ jobs:
           echo "Arvox packaging helper unit test passed before the long build."
 
       - name: Apply Zenith compatibility fixes to KernelSU dev
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1637,6 +1676,7 @@ jobs:
           git diff --stat
 
       - name: Fix Clang const initialization in Zenith typecheck
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1657,6 +1697,7 @@ jobs:
           git diff --check -- include/linux/typecheck.h
 
       - name: Write first part of Zenith warning-cleanup patch
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -2073,6 +2114,7 @@ jobs:
           PATCH
 
       - name: Apply Zenith source warning cleanup patch
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euxo pipefail
@@ -2462,6 +2504,7 @@ jobs:
           cat "$LOG_DIR/warning-cleanup-checkpatch.log"
 
       - name: Move F2FS compression context off stack
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euxo pipefail
@@ -2656,6 +2699,7 @@ jobs:
           cat "$LOG_DIR/f2fs-stack-checkpatch.log"
 
       - name: Fix CIFS linkage and full-build warnings in Zenith
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -2917,6 +2961,7 @@ jobs:
           git diff --check
 
       - name: Integrate KernelSU Next into Zenith
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euxo pipefail
@@ -2946,6 +2991,7 @@ jobs:
           grep -Fxq 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig
 
       - name: Apply original config and resolve new options
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euxo pipefail
@@ -2996,6 +3042,7 @@ jobs:
           grep -E '^CONFIG_(X86_64|MODULES|KSU|KSU_X86_PATCH_SYSCALL_DISPATCHER|KPROBES|KPROBES_ON_FTRACE|KPROBE_EVENTS|EXT4_FS|OVERLAY_FS|WIRELESS|CFG80211|MAC80211|RFKILL|BT|BT_HCIBTUSB|USB|FW_LOADER|MODVERSIONS|LTO_CLANG_FULL)=' "$OUT_DIR/.config"
 
       - name: Prepare UAPI and SELinux headers for KernelSU
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euxo pipefail
@@ -3044,6 +3091,7 @@ jobs:
           } | tee "$LOG_DIR/selinux-generated-headers.log"
 
       - name: Preflight compile KernelSU subtree
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -3105,6 +3153,7 @@ jobs:
           cat "$KSU_MEMBERS"
 
       - name: Check KernelSU Full-LTO link diagnostics
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -3120,6 +3169,7 @@ jobs:
           test -s "$RUNNER_TEMP/zenith-kernelsu-preflight.o"
 
       - name: Preflight compile warning-cleanup targets
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -3214,6 +3264,7 @@ jobs:
           echo "Warning-cleanup target preflight passed with zero warnings in $((END - START)) seconds."
 
       - name: Verify toolchains
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euxo pipefail
@@ -3230,6 +3281,7 @@ jobs:
           df -h /
 
       - name: Compile bzImage and modules
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         id: compile
         shell: bash
         run: |
@@ -3310,6 +3362,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build and verify Arvox AX900 AIC8800D80 modules
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         id: arvox
         shell: bash
         run: |
@@ -3375,6 +3428,7 @@ jobs:
           modinfo "$AIC_FDRV"
 
       - name: Compile and verify all 15 original Bliss external modules
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -3467,6 +3521,7 @@ jobs:
           PYCRC
 
       - name: Install and package kernel plus Arvox and Bliss modules
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -3573,7 +3628,7 @@ jobs:
             grep -Fq "updates/$name.ko:" "$RELEASE_ROOT/modules.dep"
           done
           TOTAL_MODULES="$(find "$RELEASE_ROOT" -type f -name '*.ko' | wc -l)"
-          echo "Total installed modules: $TOTAL_MODULES (V16 baseline: 4043; V18 target: 4058)"
+          echo "Total installed modules: $TOTAL_MODULES (V16 baseline: 4043; V19 target: 4058)"
           echo "TOTAL_MODULES=$TOTAL_MODULES" >> "$GITHUB_ENV"
 
           test -s "$RELEASE_ROOT/modules.dep"
@@ -3650,6 +3705,7 @@ jobs:
           echo "Arvox installation and packaging completed successfully."
 
       - name: Enforce zero-warning build gate
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -3701,6 +3757,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Collect verified build outputs
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         shell: bash
         run: |
           set -euxo pipefail
@@ -3792,6 +3849,7 @@ jobs:
           du -sh "$ARTIFACT_DIR"/*
 
       - name: Upload compiled kernel artifact
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
         uses: actions/upload-artifact@v4
         with:
           name: zenith-6.9-kernelsu-next-${{ github.run_number }}
@@ -3799,6 +3857,17 @@ jobs:
           retention-days: 14
           compression-level: 0
           if-no-files-found: error
+
+      - name: Upload verified external source report (source-only mode)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: zenith-external-source-check-${{ github.run_number }}
+          path: |
+            build-logs/bliss-external-source.log
+            bliss-external-staging/source-commits.txt
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Upload diagnostics if build fails
         if: ${{ failure() }}
