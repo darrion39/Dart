@@ -1,4 +1,4 @@
-name: V24 Zenith 6.9 - KernelSU Next + Arvox AX900 + 15 Bliss drivers
+name: V25 Zenith 6.9 - KernelSU Next + Arvox AX900 + 15 Bliss drivers
 'on':
   workflow_dispatch:
     inputs:
@@ -15,6 +15,7 @@ name: V24 Zenith 6.9 - KernelSU Next + Arvox AX900 + 15 Bliss drivers
     - main
     paths:
     - .github/workflows/build-zenith-kernel-v3.yml
+    - .github/workflows/build-zenith-kernel-v3-v25-preflight.yml
 permissions:
   contents: read
 concurrency:
@@ -29,7 +30,7 @@ jobs:
       DEBIAN_FRONTEND: noninteractive
       ZENITH_LLVM: /usr/lib/llvm-19/bin/
       LIBCLANG_PATH: /usr/lib/llvm-19/lib
-      WORKFLOW_REVISION: 2026-12-23-v24-exact-source-patches-early-strict-preflight
+      WORKFLOW_REVISION: 2026-12-23-v25-exact-source-mode-preflight
       KERNEL_REPO: https://github.com/android-generic/kernel-zenith.git
       KERNEL_BRANCH: '6.9'
       KERNEL_COMMIT: 12777f26667d321594dc60d2c1814d8ec9152dea
@@ -205,17 +206,22 @@ jobs:
         groups = ('broadcom-wl', 'rtl8812au', 'rtl8821au', 'rtl8821ce', 'rtl8821cu', 'rtl88x2bu', 'tp_smapi')
         suffixes = {'.c', '.h', '.S', '.s', '.inc', '.mk', '.lds'}
         names = {'Makefile', 'Kbuild', 'Kconfig', 'COPYING', 'LICENSE', 'README'}
+        mode_rows = ['group\tpath\tgit_mode\tgit_blob']
         with zipfile.ZipFile(out, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=5) as z:
             for group in groups:
                 folder = (root/group).resolve()
                 if folder.parent != root:
                     raise SystemExit(f'Unexpected driver checkout: {folder}')
-                files = subprocess.check_output(['git', '-C', str(folder), 'ls-files', '-z']).split(b'\0')
+                files = subprocess.check_output(['git', '-C', str(folder), 'ls-files', '--stage', '-z']).split(b'\0')
                 count = 0
                 for item in files:
                     if not item:
                         continue
-                    name = pathlib.Path(item.decode('utf-8', errors='surrogateescape'))
+                    header, tracked = item.split(b'\t', 1)
+                    mode, oid, stage = header.split()
+                    if stage != b'0':
+                        raise SystemExit(f'Unmerged source entry: {tracked!r}')
+                    name = pathlib.Path(tracked.decode('utf-8', errors='surrogateescape'))
                     if name.is_absolute() or '..' in name.parts or '.git' in name.parts:
                         raise SystemExit(f'Unsafe tracked path: {name}')
                     if name.suffix not in suffixes and name.name not in names:
@@ -228,21 +234,24 @@ jobs:
                     if b'\0' in data:
                         continue
                     z.writestr(f'{group}/{name.as_posix()}', data)
+                    mode_rows.append(f'{group}\t{name.as_posix()}\t{mode.decode()}\t{oid.decode()}')
                     count += 1
                 if count == 0:
                     raise SystemExit(f'No tracked source files in {group}')
                 print(f'{group}: {count} tracked source files in diagnostic snapshot')
             z.write(out.parent/'source-commits.txt', 'source-commits.txt')
+            z.writestr('source-file-modes.tsv', '\n'.join(mode_rows) + '\n')
         print(f'Original source snapshot ready: {out.stat().st_size} bytes')
         PYSOURCETREE
-        python3 - "$BLISS_EXT_DIR" <<'PYV24EXACT'
-        # V24: exact patch data produced from the V23 runner's original tracked source.
+        python3 - "$BLISS_EXT_DIR" <<'PYV25EXACT'
+        # V25: exact patch data and file modes taken from the actual V24 runner.
         # Check every file's original digest and every Git patch before applying any.
         import base64
         import gzip
         import hashlib
         import pathlib
         import subprocess
+        import stat
         import sys
 
         root = pathlib.Path(sys.argv[1]).resolve()
@@ -252,11 +261,21 @@ jobs:
         def git(folder, *args, patch=None):
             subprocess.run(['git', '-C', str(folder), *args], input=patch, check=True)
 
-        def verify_files(folder, files, phase):
-            for name, hashes in files.items():
+        def verify_files(folder, entry, phase):
+            for name, hashes in entry["files"].items():
                 path = folder / name
                 if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(folder):
                     raise SystemExit(f'Invalid source file: {path}')
+                mode = entry['modes'][name]
+                index = subprocess.check_output(['git', '-C', str(folder), 'ls-files', '--stage', '-z', '--', name])
+                records = [record for record in index.split(b'\0') if record]
+                if len(records) != 1:
+                    raise SystemExit(f'Unexpected Git index entry count: {path}')
+                header, tracked = records[0].split(b'\t', 1)
+                git_mode, _, stage = header.split()
+                disk_mode = '100755' if path.stat().st_mode & stat.S_IXUSR else '100644'
+                if tracked != name.encode() or stage != b'0' or git_mode.decode() != mode or disk_mode != mode:
+                    raise SystemExit(f'File mode mismatch: {path} expected {mode}, index {git_mode.decode()}, disk {disk_mode}')
                 actual = digest(path.read_bytes())
                 if actual != hashes[phase]:
                     raise SystemExit(f'Source digest mismatch: {path} expected {hashes[phase]} got {actual}')
@@ -325,6 +344,23 @@ jobs:
                         "582eb1a3b95fc2826a33aa199b1b749b195b5fc895edc64c0a6bba6b99376448"
                     ]
                 },
+                "modes": {
+                    "core/rtw_ioctl_set.c": "100644",
+                    "core/rtw_mlme_ext.c": "100644",
+                    "core/rtw_pwrctrl.c": "100644",
+                    "core/rtw_security.c": "100644",
+                    "core/rtw_wlan_util.c": "100644",
+                    "hal/hal_usb_led.c": "100644",
+                    "hal/odm.c": "100644",
+                    "hal/odm_HWConfig.c": "100644",
+                    "hal/rtl8812a_hal_init.c": "100644",
+                    "hal/rtl8812a_phycfg.c": "100644",
+                    "hal/rtl8812a_rf6052.c": "100644",
+                    "hal/usb_ops_linux.c": "100644",
+                    "include/ieee80211.h": "100644",
+                    "include/wlan_bssdef.h": "100644",
+                    "os_dep/ioctl_cfg80211.c": "100644"
+                },
                 "patch_b64gzip": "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",
                 "patch_sha256": "311d8c5d9cc198b91624a2035ff3cf079379d836a1e315804340f555d7760356"
             },
@@ -358,6 +394,15 @@ jobs:
                         "2345321a5cb229f35d3e1779259e4b693401174d776d6da1ff200c595c5102cd",
                         "879251b5204f6e9ea0042edc99ce31713dcbebe6ffae03de29a1757bc9fbc401"
                     ]
+                },
+                "modes": {
+                    "core/rtw_mlme_ext.c": "100644",
+                    "include/rtl8812a_sreset.h": "100644",
+                    "include/rtw_mlme_ext.h": "100644",
+                    "include/rtw_recv.h": "100644",
+                    "os_dep/linux/ioctl_cfg80211.c": "100644",
+                    "os_dep/linux/os_intfs.c": "100644",
+                    "os_dep/linux/usb_intf.c": "100644"
                 },
                 "patch_b64gzip": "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",
                 "patch_sha256": "f1dabefd6ca5bc8e9d24d0a3d8bd23623444e4768372c6fa0591f4cc425264de"
@@ -421,8 +466,24 @@ jobs:
                         "d99984bc63d89ace8c14c39ca41d6532d498e33887eb6f7d06fa9a6a4359d973"
                     ]
                 },
-                "patch_b64gzip": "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",
-                "patch_sha256": "fc8c589c44e9ce57d7b20b6e0ef0424753764df41961dc067ad3c3bdc832063d"
+                "modes": {
+                    "core/rtw_ap.c": "100644",
+                    "core/rtw_mlme_ext.c": "100755",
+                    "core/rtw_odm.c": "100644",
+                    "core/rtw_security.c": "100644",
+                    "core/rtw_sta_mgt.c": "100644",
+                    "core/rtw_wlan_util.c": "100644",
+                    "hal/hal_dm.c": "100644",
+                    "hal/hal_mp.c": "100644",
+                    "hal/phydm/phydm_ccx.c": "100644",
+                    "hal/rtl8821c/pci/rtl8821ce_recv.c": "100755",
+                    "hal/rtl8821c/pci/rtl8821ce_xmit.c": "100755",
+                    "include/ieee80211.h": "100644",
+                    "include/rtw_recv.h": "100644",
+                    "os_dep/linux/ioctl_cfg80211.c": "100644"
+                },
+                "patch_b64gzip": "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",
+                "patch_sha256": "84fd18fc4fa030f97c78f053e1fe2525efa37b16a731f44ae7f25fbd293b544b"
             },
             "rtl8821cu": {
                 "files": {
@@ -450,6 +511,14 @@ jobs:
                         "de12c9a48791ae0a2a2db8191dcf2a4ed50b2fed12370c51e047662a128f2f7c",
                         "f44ed446c08c46edef1ccde4cffeadf506df7cac21d96ed93ca68cc8587a9200"
                     ]
+                },
+                "modes": {
+                    "core/rtw_mlme_ext.c": "100644",
+                    "include/rtw_mlme_ext.h": "100644",
+                    "include/rtw_recv.h": "100644",
+                    "os_dep/linux/ioctl_cfg80211.c": "100644",
+                    "os_dep/linux/os_intfs.c": "100644",
+                    "os_dep/linux/usb_intf.c": "100644"
                 },
                 "patch_b64gzip": "H4sIAAAAAAACA7VXe2+bSBD/2/4Uo1atIAYCxM/mYl3OdduoiVPl0Tv1dFphWMIqDnCwxMmd+t1vZsGO32kqnSKHZXZeu/ObB4EIQzDNGyHB2/eTjO9ncsruJnec8Qdp+TDeRK2LOOAPYLfbHbcZWpbbDd3QbYNj2+1ms26a5mZt9UajsUXjr7+C6bjtnmN0oDFbIPE+EQFMRHzLA5ZLTxY586NbJoNJrjEv8FLJM9hLq5VehxpTmvldzqXmR9y/9SbinhtgP9i2Abn4hyfhwoauH64ISe5lQTKNV0RmZCVQN2siBE2bGTb75JGIw8QiZxlHX8cTkUc8gKMjYFcX10Ndh3/rDSX3IjGUglqN8RgFmJ8JKXxvwsaR9jZF9jQT92YfFyzy8ohNEv/WgLci+/tUHawWJhloAo7APgQBv8Do+oxdXh3jS6NRqa6lEffQILzV1jX+Kf5CRSo8zZ7TUuFRix6FJ0l55kmRxGz8qOLD3+HlwGsRBjyEwfnow8lHdjk4HrHfjgefz7+gOd/LOcxJJ6OP7PzLO3TErNWKLow9/xYjbJSL8dSYUVgShhidQ7zBBT50OiUUIYjMvl/g/UReHPPJEtt4usY2nt4lAV9RVpnYoHNuHBR/zBGNSEWSFPENK2K8Aajidbh+AWeDATs7fz+sB4vpJmJ/UgQrmRBhfmzeqJLOC+2W2+lYVi/oeW3uLSfdFtEy77ZsUmzdTpMiWz6QwOPiDq7en16yJKXwElDwTICHEjEPtOpgx1dnw1N2MWBfjq8Gnyj7XpcccHH1exl3wtv5Bzb4BO7KNoUfY49b7OwSXNuum6/5JOfrZgbXl1fnZ8MLNvz29eQbCpycDV293kD2H2be6ZrzrGugXNsewIz792vBK4lV4FrOgR+6TcsKOo7d4872wFVi60GrNihgXcc1DlrQoKfjUMgYE/GEDkBpKHwoQUkiLMy8Ow572QNWOCYTpUfRNARzSdYJtd+psD2vJ72Vy1oYUhRZr5uYyJjKpHdchFQSskN6X1fy9EIMC6+YSBs81Yo4FzcYZ8AUx5Kvz9RjdSKLGZdFFsOy2s0H6i4dAS2tHqC2vweVPhlx9IapArm3rwr/zrNQ8Vi9HtJb9oxS6eJhzX5hRUFmVTYU2494HXjSe95t4iK3zZ9323zObbKh2Mht/Ft1HNubhBsunzSzCY+1Le6otb6cZ0nOAp7uo9LiYV8kvpwwP7zp2q7jqAll536Vfa7X9Vo+ls2AB+1w3FnOvt0aykTczUM52eyo9lg+kIAho6ydcamOMRUSH3EiRfi4MMBUC4NkqPtRU5qqR9l5DOo8N4lMgD8IOWsxoJ2ejK7/YF+HF5cn5yM2wB4D/SP4PLwYYV2uyFrLAOzXYOsIk9p2b+YzSRpzGfB7HCP8CIsiSpIwNcufEibsl9UTfkJBKR0jIHaAAl8QZWG+DoennQoIvuO7buDi0NoKgl7H2QGEBdkNEFjYVR3UPugYzgH20GqBxCoD1AxLSOAykkkyYZQNQXZPc5+Wy6zwJY4USOL3wsdEUKev6DMRxU5hr01xG9MV/5t9wTkv7zOVGU0nhAli0MuBCpVM/PRRI0tmP8DBjjA2FWn0SNYUq9lX7/ps3+zHmIIGjUYonv+sOM2V1eS8KF6O29+B8LDLx1ej/eNX89l7VcNW33aLoWFVhpdN4maOtciA9xcnmDJV1qwoqZhK48u2XypPQZx9AGAgF6qATiAp4c9oCtcokrOwzr9x8NpKwLWahmMT4MrF/wI4vGg/Rl8Q6dVJwimbn3jpiE8bOgbiTWC9CV6VOACI8IuFGgVyiexu6mX8ScmGvbwYz3XtxsuiN5uCv+DUJty8THwzfsYFVYIwMSgnGaFf25wiurGGnZfIwkpCzWSVZ+TY9vpY5GNVrNbr49NOVR9Dz/XtZteyeM9ttTy+oz4uyG6ojwu7BNeDgy41x/KhoKrgRiglToQbzJ5H6mujrPkvanSuAW3sdT3V6CxUh9os/E0zL7XKMmDlUSHpM56mTLRN1z4jUXiepJ7nnne1Fwqpg/0HwP4CaHoRAAA=",
                 "patch_sha256": "291792a5997ebfeac33d8c3621b235e5ee4cea7999322c9487cecc7070ba26e3"
@@ -481,6 +550,14 @@ jobs:
                         "c40b27ff3067677f17d86bc590db28e105d9356053b457bafca386cebdaa04de"
                     ]
                 },
+                "modes": {
+                    "core/rtw_mlme_ext.c": "100644",
+                    "include/rtw_mlme_ext.h": "100644",
+                    "include/rtw_recv.h": "100644",
+                    "os_dep/linux/ioctl_cfg80211.c": "100644",
+                    "os_dep/linux/os_intfs.c": "100644",
+                    "os_dep/linux/usb_intf.c": "100644"
+                },
                 "patch_b64gzip": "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",
                 "patch_sha256": "aa46e344c0a95edd11104939c281e9cd752367d3c968bd70e8c400e5cec82fad"
             },
@@ -490,6 +567,9 @@ jobs:
                         "db8a176813dba21eed670adc4a6fedeb619264023a6dccf6b9569dbfbec6fae9",
                         "6a9cc895622b747dc2455c648d8c5c44144a341be6ffe03e500884416bb1b26c"
                     ]
+                },
+                "modes": {
+                    "thinkpad_ec.c": "100644"
                 },
                 "patch_b64gzip": "H4sIAAAAAAACA42QPW/CMBRF5+RXXGUpkAQCTSlLJSitVAYkhgyVqspybIdYQBzFDyjqn69puvRDKpNlv+tzrp7URYE4XmsCH1Cpq03NJVOiL5B/v/u6kuoNxVhNJsm43xfDfJikKYZJMk5TP47jnwQ/DMNflOkUcXoziW4Rtod7sMRJC+iKwJiuXBe506xwQmb3uaVGV+vOeUqnWkUQprIEUfIGvXbe9f9giFKJDfskmcbJOwejpUu++/AGPcxQqCPMVmJnpNpaUMkJJT8ocKyNkXicI9+7Lqa6IjSqNg3BcXWFh+UCvYEfe869F21de7KkdkxLUM2OpSa11ZZeXnHnjKH31a/tfuk3eF62Ys7GlrNs/tQJFvfLIEKQnVe64hKz6yToRv/nstH1RbnnUXrOfQB6tHgoFgIAAA==",
                 "patch_sha256": "2cb7d8bafdba907d0a55bd057f1c9355d92be050e1d6eae0acf3d82d926c9a7a"
@@ -504,28 +584,28 @@ jobs:
             top = subprocess.check_output(['git', '-C', str(folder), 'rev-parse', '--show-toplevel'], text=True).strip()
             if pathlib.Path(top).resolve() != folder:
                 raise SystemExit(f'Invalid driver Git root: {folder}')
-            verify_files(folder, entry['files'], 0)
+            verify_files(folder, entry, 0)
             patch = gzip.decompress(base64.b64decode(entry['patch_b64gzip'], validate=True))
             if digest(patch) != entry['patch_sha256']:
                 raise SystemExit(f'Damaged embedded patch: {group}')
-            git(folder, 'apply', '--check', '--whitespace=error-all', '-', patch=patch)
+            git(folder, 'apply', '--check', '--index', '--whitespace=error-all', '-', patch=patch)
             validated.append((folder, entry, patch))
-            print(f'{group}: {len(entry["files"])} source file digests and strict patch check PASS', flush=True)
+            print(f'{group}: {len(entry["files"])} source file digests, modes and strict patch check PASS', flush=True)
 
         for folder, entry, patch in validated:
             git(folder, 'apply', '--whitespace=error-all', '-', patch=patch)
-            verify_files(folder, entry['files'], 1)
+            verify_files(folder, entry, 1)
             git(folder, 'diff', '--check')
-            print(f'{folder.name}: patched source digests and whitespace check PASS', flush=True)
+            print(f'{folder.name}: patched source digests, modes and whitespace check PASS', flush=True)
         print('All exact source patches applied and verified.', flush=True)
-        PYV24EXACT
+        PYV25EXACT
         for group in "${groups[@]}"; do
           if [[ "$(git -C "$group" rev-parse --show-toplevel)" == "$BLISS_EXT_DIR/$group" ]]; then
             git -C "$group" diff --check
             git -C "$group" diff > "$BLISS_EXT_STAGE/$group-source-fixes.patch"
           fi
         done
-        echo "Applied source-verified V24 patches; strict warning audit enabled."
+        echo "Applied source-and-mode-verified V25 patches; strict warning audit enabled."
         ZENITH_AUDIT_STAGE_BODY_20261223
         set +e
         bash --noprofile --norc -e -o pipefail "$stage_script" 2>&1 | tee "$LOG_DIR/bliss-external-source.log"
@@ -3418,7 +3498,7 @@ jobs:
       if: ${{ success() && (github.event_name != 'workflow_dispatch' || (!inputs.source_only && inputs.preflight_only)) }}
       uses: actions/upload-artifact@v4
       with:
-        name: zenith-preflight-v24-${{ github.run_number }}
+        name: zenith-preflight-v25-${{ github.run_number }}
         path: |
           build-logs/
           bliss-external-staging/groups.txt
@@ -3433,7 +3513,7 @@ jobs:
       if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_only }}
       uses: actions/upload-artifact@v4
       with:
-        name: zenith-external-source-v24-${{ github.run_number }}
+        name: zenith-external-source-v25-${{ github.run_number }}
         path: |
           build-logs/bliss-external-source.log
           bliss-external-staging/source-commits.txt
@@ -3445,7 +3525,7 @@ jobs:
       if: ${{ failure() }}
       uses: actions/upload-artifact@v4
       with:
-        name: zenith-6.9-v24-failure-logs-${{ github.run_number }}
+        name: zenith-6.9-v25-failure-logs-${{ github.run_number }}
         path: |
           build-logs/
           bliss-external-staging/source-commits.txt
