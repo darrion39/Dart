@@ -1,4 +1,4 @@
-name: V27 Zenith 6.9 - KernelSU Next + Arvox AX900 + 15 Bliss drivers
+name: V28 Zenith 6.9 - KernelSU Next + Arvox AX900 + 15 Bliss drivers
 'on':
   workflow_dispatch:
     inputs:
@@ -15,7 +15,7 @@ name: V27 Zenith 6.9 - KernelSU Next + Arvox AX900 + 15 Bliss drivers
     - main
     paths:
     - .github/workflows/build-zenith-kernel-v3.yml
-    - .github/workflows/build-zenith-kernel-v3-v27-preflight.yml
+    - .github/workflows/build-zenith-kernel-v3-v28-preflight.yml
 permissions:
   contents: read
 concurrency:
@@ -30,7 +30,7 @@ jobs:
       DEBIAN_FRONTEND: noninteractive
       ZENITH_LLVM: /usr/lib/llvm-19/bin/
       LIBCLANG_PATH: /usr/lib/llvm-19/lib
-      WORKFLOW_REVISION: 2026-12-23-v27-source-diagnostic-fixes
+      WORKFLOW_REVISION: 2026-12-23-v28-broadcom-approved-diagnostic
       KERNEL_REPO: https://github.com/android-generic/kernel-zenith.git
       KERNEL_BRANCH: '6.9'
       KERNEL_COMMIT: 12777f26667d321594dc60d2c1814d8ec9152dea
@@ -65,7 +65,8 @@ jobs:
           echo 'Mode: strict preflight followed by full kernel build'
         fi
         echo "Running workflow revision: $WORKFLOW_REVISION"
-        echo "Expected build: warning-clean Zenith + KernelSU Next + source-built AIC8800D80 Arvox AX900 modules + 15 original Bliss external modules"
+        echo "Expected build: Zenith with zero unapproved diagnostics + KernelSU Next + source-built AIC8800D80 Arvox AX900 modules + 15 original Bliss external modules"
+        echo 'Policy: one exact known Broadcom wl.o objtool diagnostic per eligible stage may be accepted; the diagnostic remains visible.'
     - name: Checkout workflow repository
       uses: actions/checkout@v4
       with:
@@ -77,23 +78,50 @@ jobs:
         set -euo pipefail
         mkdir -p "$LOG_DIR"
         cat > "$RUNNER_TEMP/zenith-warning-scan.py" <<'PYWARNING'
-        import pathlib, re, sys
-        # Match actual warning diagnostics, not "0 warnings" summaries or CHECK advisories.
+        import argparse, os, pathlib, re, sys
+        # V28: default is strict; only the user-approved, pinned Broadcom diagnostic
+        # is eligible, in the exact known driver log or its final build stage log.
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--permit-known-broadcom', action='store_true')
+        parser.add_argument('--accepted-file', type=pathlib.Path)
+        parser.add_argument('logs', nargs='+', type=pathlib.Path)
+        args = parser.parse_args()
+        if args.permit_known_broadcom != (args.accepted_file is not None):
+            parser.error('The exception requires a separate accepted-diagnostic report')
         ansi = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
         warning = re.compile(r'(?i)(?:^|[\s:])warning(?:\[[^\]]+\])?\s*:|^\s*warning!|^\s*W:\s|^\s*##\[warning\]')
-        errors = []
-        for name in sys.argv[1:]:
-            path = pathlib.Path(name)
-            if not path.is_file():
-                print(f'Missing required log: {path}', file=sys.stderr)
+        accepted, blocking, diagnostics = [], [], []
+        eligible = {'external-preflight-broadcom-wl.log', 'bliss-external-broadcom-wl.log', 'audit-step-30.log'}
+        if args.permit_known_broadcom:
+            logdir = pathlib.Path(os.environ['LOG_DIR']).resolve()
+            exact = str(pathlib.Path(os.environ['BLISS_EXT_DIR'])/'broadcom-wl/wl.o') + ': warning: objtool: aes_cbc_encrypt_pad+0x4c: unannotated intra-function call'
+        # Refuse missing logs and repeated log arguments. Never convert errors to passes.
+        seen = set()
+        for path in args.logs:
+            resolved = path.resolve()
+            if not path.is_file() or resolved in seen:
+                print(f'Missing or duplicate required log: {path}', file=sys.stderr)
                 sys.exit(2)
+            seen.add(resolved)
+            accepted_here = 0
             for number, line in enumerate(path.read_text(errors='replace').splitlines(), 1):
                 clean = ansi.sub('', line)
-                if warning.search(clean):
-                    errors.append(f'{path.name}:{number}:{clean}')
-        for item in errors:
+                if not warning.search(clean):
+                    continue
+                record = f'{path.name}:{number}:{clean}'
+                diagnostics.append(record)
+                if (args.permit_known_broadcom and path.name in eligible
+                        and resolved == logdir/path.name and clean == exact
+                        and accepted_here == 0):
+                    accepted.append(record)
+                    accepted_here += 1
+                else:
+                    blocking.append(record)
+        if args.accepted_file is not None:
+            args.accepted_file.write_text(''.join(item+'\n' for item in accepted))
+        for item in diagnostics:
             print(item)
-        sys.exit(1 if errors else 0)
+        sys.exit(1 if blocking else 0)
         PYWARNING
         cat > "$RUNNER_TEMP/zenith-error-scan.py" <<'PYERROR'
         import pathlib, re, sys
@@ -2669,6 +2697,7 @@ jobs:
 
         # The same configured tree, compiler and flags will be used by the final build.
         # No fake Module.symvers, no KBUILD_MODPOST_WARN, no disabled diagnostics.
+        # The exact Broadcom diagnostic is accepted at the log gate only.
         base=(--output-sync=target O="$OUT_DIR" ARCH=x86_64 LLVM="$ZENITH_LLVM" LLVM_IAS=1)
         scan="$RUNNER_TEMP/zenith-warning-scan.py"
         prepare_log="$LOG_DIR/preflight-modules-prepare.log"
@@ -2780,7 +2809,7 @@ jobs:
         # A separate log for every group; keep going after a failed compile so the
         # first diagnostic run reports all independently buildable problems.
         report="$LOG_DIR/external-preflight-results.tsv"
-        printf 'group\tmake_exit\twarning_diagnostics\terror_diagnostics\tobjects_verified\tobjects_expected\tresult\n' > "$report"
+        printf 'group\tmake_exit\twarning_diagnostics\taccepted_diagnostics\terror_diagnostics\tobjects_verified\tobjects_expected\tresult\n' > "$report"
         failed=0
         check_group() {
           local tag="$1" dir="$2"
@@ -2788,11 +2817,12 @@ jobs:
           local log="$LOG_DIR/external-preflight-$tag.log"
           local diagnostics="$LOG_DIR/external-preflight-$tag-warnings.txt"
           local error_diagnostics="$LOG_DIR/external-preflight-$tag-errors.txt"
-          local marker rc warning_rc error_rc warnings=0 errors=0 verified=0 name result
+          local accepted_diagnostics="$LOG_DIR/external-preflight-$tag-accepted.txt"
+          local marker rc warning_rc error_rc warnings=0 accepted=0 errors=0 verified=0 name result
           local -a found statuses targets
           if [[ ! -f "$dir/Makefile" && ! -f "$dir/Kbuild" ]]; then
             printf 'Missing Kbuild source: %s\n' "$dir" | tee "$log"
-            printf '%s\t127\t0\t0\t0\t%s\tFAIL\n' "$tag" "$#" >> "$report"
+            printf '%s\t127\t0\t0\t0\t0\t%s\tFAIL\n' "$tag" "$#" >> "$report"
             failed=1
             return 0
           fi
@@ -2815,7 +2845,13 @@ jobs:
           rc="${statuses[0]}"
           if [[ "$rc" -eq 0 ]]; then rc="${statuses[1]}"; fi
           warning_rc=0
-          python3 "$scan" "$log" > "$diagnostics" || warning_rc=$?
+          : > "$accepted_diagnostics"
+          if [[ "$tag" == broadcom-wl ]]; then
+            python3 "$scan" --permit-known-broadcom --accepted-file "$accepted_diagnostics" "$log" > "$diagnostics" || warning_rc=$?
+          else
+            python3 "$scan" "$log" > "$diagnostics" || warning_rc=$?
+          fi
+          accepted="$(wc -l < "$accepted_diagnostics")"
           warnings="$(wc -l < "$diagnostics")"
           error_rc=0
           python3 "$RUNNER_TEMP/zenith-error-scan.py" "$log" > "$error_diagnostics" || error_rc=$?
@@ -2846,7 +2882,8 @@ jobs:
             result=FAIL
             failed=1
           fi
-          printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$tag" "$rc" "$warnings" "$errors" "$verified" "$#" "$result" >> "$report"
+          if [[ "$result" == PASS && "$accepted" -gt 0 ]]; then result=PASS_WITH_KNOWN_WARNING; fi
+          printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$tag" "$rc" "$warnings" "$accepted" "$errors" "$verified" "$#" "$result" >> "$report"
           return 0
         }
 
@@ -2860,12 +2897,13 @@ jobs:
         {
           echo '### External-driver object preflight (before full kernel build)'
           echo
-          echo '| Group | Make exit | Warning diagnostics | Error diagnostics | Fresh objects | Result |'
-          echo '|---|---:|---:|---:|---:|---|'
-          tail -n +2 "$report" | while IFS=$'\t' read -r group rc warnings errors verified expected result; do
-            printf '| %s | %s | %s | %s | %s/%s | %s |\n' "$group" "$rc" "$warnings" "$errors" "$verified" "$expected" "$result"
+          echo '| Group | Make exit | Total warnings | Accepted Broadcom | Errors | Fresh objects | Result |'
+          echo '|---|---:|---:|---:|---:|---:|---|'
+          tail -n +2 "$report" | while IFS=$'\t' read -r group rc warnings accepted errors verified expected result; do
+            printf '| %s | %s | %s | %s | %s | %s/%s | %s |\n' "$group" "$rc" "$warnings" "$accepted" "$errors" "$verified" "$expected" "$result"
           done
           echo
+          echo 'Any accepted Broadcom diagnostic remains in the raw log and accepted-diagnostic report; no objtool check was disabled.'
           echo 'Final module linking and symbol CRC checks still require the full kernel output.'
         } >> "$GITHUB_STEP_SUMMARY"
         if [[ "$failed" -ne 0 ]]; then
@@ -2873,7 +2911,7 @@ jobs:
           exit 1
         fi
         sha256sum "$OUT_DIR/.config" "$BLISS_EXT_STAGE/groups.txt" "$BLISS_EXT_STAGE/source-commits.txt" > "$BLISS_EXT_STAGE/preflight-passed.sha256"
-        echo 'All 15 Bliss and both Arvox module objects built before the full kernel build; no detected warnings.'
+        echo 'All 15 Bliss and both Arvox module objects built before the full kernel build; no unapproved diagnostic.'
     - name: Preflight compile KernelSU subtree
       if: ${{ github.event_name != 'workflow_dispatch' || !inputs.source_only }}
       shell: bash
@@ -3312,6 +3350,18 @@ jobs:
             continue
           fi
           cat "$log" >> "$LOG_DIR/bliss-external-build.log"
+          accepted_log="$LOG_DIR/bliss-external-$tag-accepted.txt"
+          : > "$accepted_log"
+          scan_args=()
+          if [[ "$tag" == broadcom-wl ]]; then
+            scan_args=(--permit-known-broadcom --accepted-file "$accepted_log")
+          fi
+          if ! python3 "$RUNNER_TEMP/zenith-warning-scan.py" "${scan_args[@]}" "$log" > "$LOG_DIR/bliss-external-$tag-warnings.txt"; then
+            failed=1
+          fi
+          if ! python3 "$RUNNER_TEMP/zenith-error-scan.py" "$log" > "$LOG_DIR/bliss-external-$tag-errors.txt"; then
+            failed=1
+          fi
           if [ -f "$dir/Module.symvers" ]; then
             cat "$dir/Module.symvers" >> "$BLISS_EXT_STAGE/combined.symvers"
           fi
@@ -3370,7 +3420,12 @@ jobs:
         set -e
         if [ "${result[0]}" -ne 0 ]; then exit "${result[0]}"; fi
         if [ "${result[1]}" -ne 0 ]; then exit "${result[1]}"; fi
-        python3 "$RUNNER_TEMP/zenith-warning-scan.py" "$LOG_DIR/audit-step-30.log"
+        python3 "$RUNNER_TEMP/zenith-warning-scan.py" --permit-known-broadcom \
+          --accepted-file "$LOG_DIR/full-external-accepted.txt" "$LOG_DIR/audit-step-30.log"
+        python3 "$RUNNER_TEMP/zenith-error-scan.py" "$LOG_DIR/audit-step-30.log"
+        # Stage stdout must agree with the isolated Broadcom build log.
+        test "$(wc -l < "$LOG_DIR/full-external-accepted.txt")" -eq \
+          "$(wc -l < "$LOG_DIR/bliss-external-broadcom-wl-accepted.txt")"
     - name: Install and package kernel plus Arvox and Bliss modules
       if: ${{ github.event_name == 'workflow_dispatch' && !inputs.source_only && !inputs.preflight_only }}
       shell: bash
@@ -3565,7 +3620,7 @@ jobs:
         if [ "${result[0]}" -ne 0 ]; then exit "${result[0]}"; fi
         if [ "${result[1]}" -ne 0 ]; then exit "${result[1]}"; fi
         python3 "$RUNNER_TEMP/zenith-warning-scan.py" "$LOG_DIR/arvox-package.log"
-    - name: Enforce zero-warning build gate
+    - name: Enforce build warning policy (one known Broadcom diagnostic type only)
       if: ${{ github.event_name == 'workflow_dispatch' && !inputs.source_only && !inputs.preflight_only }}
       shell: bash
       run: |
@@ -3606,7 +3661,8 @@ jobs:
           "$LOG_DIR/arvox-package.log"
         )
         set +e
-        python3 "$RUNNER_TEMP/zenith-warning-scan.py" "${required[@]}" > "$LOG_DIR/all-build-warnings.txt"
+        python3 "$RUNNER_TEMP/zenith-warning-scan.py" --permit-known-broadcom \
+          --accepted-file "$LOG_DIR/accepted-build-warnings.txt" "${required[@]}" > "$LOG_DIR/all-build-warnings.txt"
         status=$?
         set -e
         if [ "$status" -ne 0 ]; then
@@ -3614,11 +3670,24 @@ jobs:
           echo "Warning audit failed (diagnostic or missing log): $status" >&2
           exit "$status"
         fi
-        printf 'WARNING_COUNT=0
-        ' >> "$GITHUB_ENV"
-        # Preserve the original kernel-warnings file instead of truncating it.
-        echo 'Zero-warning audit passed for all required build-stage logs.'
-        echo '## Zero-warning audit: 0 detected build diagnostics' >> "$GITHUB_STEP_SUMMARY"
+        total="$(wc -l < "$LOG_DIR/all-build-warnings.txt")"
+        accepted="$(wc -l < "$LOG_DIR/accepted-build-warnings.txt")"
+        test "$total" -eq "$accepted"
+        test "$accepted" -le 2
+        {
+          echo "AUDITED_WARNING_COUNT=$total"
+          echo "ACCEPTED_WARNING_COUNT=$accepted"
+          echo "UNAPPROVED_WARNING_COUNT=0"
+        } >> "$GITHUB_ENV"
+        # Preserve all warnings, including user-approved diagnostic occurrences.
+        echo "Build warning audit: $total total, $accepted accepted Broadcom, 0 unapproved."
+        {
+          echo '## Build diagnostic audit'
+          echo "- Total detected warning occurrences: **$total**"
+          echo "- Accepted Broadcom diagnostic occurrences: **$accepted** (at most one in each of object preflight and full module build)"
+          echo '- Unapproved warning diagnostics: **0**'
+          echo '- All compiler, linker, objtool, modpost and module-install checks remain enabled.'
+        } >> "$GITHUB_STEP_SUMMARY"
     - name: Collect verified build outputs
       if: ${{ github.event_name == 'workflow_dispatch' && !inputs.source_only && !inputs.preflight_only }}
       shell: bash
@@ -3626,6 +3695,7 @@ jobs:
         set -euxo pipefail
 
         cp "$LOG_DIR/all-build-warnings.txt" "$ARTIFACT_DIR/all-build-warnings.txt"
+        cp "$LOG_DIR/accepted-build-warnings.txt" "$ARTIFACT_DIR/accepted-build-warnings.txt"
         cp "$LOG_DIR/external-preflight-results.tsv" "$ARTIFACT_DIR/external-preflight-results.tsv"
         cp "$BLISS_EXT_STAGE/preflight-passed.sha256" "$ARTIFACT_DIR/preflight-config.sha256"
         cp "$OUT_DIR/arch/x86/boot/bzImage" "$ARTIFACT_DIR/bzImage-${KERNEL_RELEASE}"
@@ -3683,7 +3753,9 @@ jobs:
         KernelSU compatibility fixes: Zenith setlease ABI and APK certificate stack allocation
         Zenith warning cleanup: CIFS linkage, driver initialization, AMD/QED stack usage, and Full-LTO F2FS fixes
         Kernel compiler: $("${ZENITH_LLVM}clang" --version | sed -n '1p')
-        Warning policy: zero compiler, linker, objtool, modpost, or module-install warning diagnostics permitted
+        Warning policy: zero unapproved warning diagnostics; only exact pinned Broadcom wl.o objtool diagnostic accepted (user approved)
+        Broadcom objtool diagnostic: aes_cbc_encrypt_pad+0x4c: unannotated intra-function call
+        All tool checks remain enabled; the accepted diagnostic is recorded, not suppressed.
         x86_64 runtime dispatcher fix: CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER=y
         Bliss external collection: $BLISS_EXT_REPO
         Bliss external collection resolved commit: $BLISS_EXT_COMMIT
@@ -3693,7 +3765,10 @@ jobs:
         Build duration seconds: $BUILD_SECONDS
         AIC module build duration seconds: $AIC_MODULE_BUILD_SECONDS
         Compiled object files: $OBJECT_COUNT
-        Compiler/linker warnings: $WARNING_COUNT
+        Kernel-build warning count: $WARNING_COUNT
+        All audited warning occurrences: $AUDITED_WARNING_COUNT
+        Accepted Broadcom warning occurrences: $ACCEPTED_WARNING_COUNT
+        Unapproved warning occurrences: $UNAPPROVED_WARNING_COUNT
         EOF
 
         (
@@ -3726,7 +3801,7 @@ jobs:
       if: ${{ success() && (github.event_name != 'workflow_dispatch' || (!inputs.source_only && inputs.preflight_only)) }}
       uses: actions/upload-artifact@v4
       with:
-        name: zenith-preflight-v27-${{ github.run_number }}
+        name: zenith-preflight-v28-${{ github.run_number }}
         path: |
           build-logs/
           bliss-external-staging/groups.txt
@@ -3741,7 +3816,7 @@ jobs:
       if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_only }}
       uses: actions/upload-artifact@v4
       with:
-        name: zenith-external-source-v27-${{ github.run_number }}
+        name: zenith-external-source-v28-${{ github.run_number }}
         path: |
           build-logs/bliss-external-source.log
           bliss-external-staging/source-commits.txt
@@ -3753,7 +3828,7 @@ jobs:
       if: ${{ failure() }}
       uses: actions/upload-artifact@v4
       with:
-        name: zenith-6.9-v27-failure-logs-${{ github.run_number }}
+        name: zenith-6.9-v28-failure-logs-${{ github.run_number }}
         path: |
           build-logs/
           bliss-external-staging/source-commits.txt
