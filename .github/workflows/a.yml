@@ -1,4 +1,4 @@
-name: V23 Zenith 6.9 - KernelSU Next + Arvox AX900 + 15 Bliss drivers
+name: V24 Zenith 6.9 - KernelSU Next + Arvox AX900 + 15 Bliss drivers
 'on':
   workflow_dispatch:
     inputs:
@@ -29,7 +29,7 @@ jobs:
       DEBIAN_FRONTEND: noninteractive
       ZENITH_LLVM: /usr/lib/llvm-19/bin/
       LIBCLANG_PATH: /usr/lib/llvm-19/lib
-      WORKFLOW_REVISION: 2026-12-23-v23-realtek-remaining-api-early-strict-preflight
+      WORKFLOW_REVISION: 2026-12-23-v24-exact-source-patches-early-strict-preflight
       KERNEL_REPO: https://github.com/android-generic/kernel-zenith.git
       KERNEL_BRANCH: '6.9'
       KERNEL_COMMIT: 12777f26667d321594dc60d2c1814d8ec9152dea
@@ -235,467 +235,297 @@ jobs:
             z.write(out.parent/'source-commits.txt', 'source-commits.txt')
         print(f'Original source snapshot ready: {out.stat().st_size} bytes')
         PYSOURCETREE
-        python3 - "$BLISS_EXT_DIR" <<'PYBLISS21'
-        import re
-        from pathlib import Path
-        
-        def patch(root):
-            root=Path(root)
-            def edit(path, pattern, replacement, required=True):
-                p=root/path
-                if not p.is_file():
-                    if required: raise SystemExit(f'Missing source: {p}')
-                    return
-                old=p.read_bytes().decode('utf-8',errors='surrogateescape')
-                new,n=re.subn(pattern,replacement,old,flags=re.M)
-                if required and not n: raise SystemExit(f'Patch did not match: {path}: {pattern}')
-                if n:
-                    p.write_bytes(new.encode('utf-8',errors='surrogateescape'))
-                    print(f'{path}: {n} source correction(s)')
-            for group in ('rtl8821au','rtl8821cu','rtl88x2bu'):
-                patch_path=group+'/os_dep/linux/os_intfs.c'
-                pattern=r'\bstrlcpy(?=\s*\(\s*info->(?:driver|version|fw_version|bus_info)\s*,)'
-                original=(root/patch_path).read_bytes().decode('utf-8',errors='surrogateescape')
-                matches=re.findall(pattern,original)
-                if len(matches) != 5:
-                    raise SystemExit(f'{patch_path}: expected five ignored-return ethtool string copies, found {len(matches)}')
-                edit(patch_path,pattern,'strscpy')
-                corrected=(root/patch_path).read_bytes().decode('utf-8',errors='surrogateescape')
-                if re.search(pattern,corrected):
-                    raise SystemExit(f'{patch_path}: obsolete ethtool string copy remains')
-                edit(group+'/os_dep/linux/usb_intf.c',r'\.usbdrv\.drvwrap\.driver\.shutdown', '.usbdrv.driver.shutdown')
-                edit(group+'/include/rtw_mlme_ext.h',r'^(\s*#)elseif\b',r'\1elif')
-            edit('rtl8821au/include/rtl8812a_sreset.h',r'(?m)^#ifndef\s+_RTL88812A_SRESET_H_\b','#ifndef _RTL8812A_SRESET_H_')
-            edit('rtl8812au/core/rtw_ioctl_set.c',r'key->KeyLength\s*!=\s*5\s*\|\|\s*key->KeyLength\s*!=\s*13','key->KeyLength != 5 && key->KeyLength != 13')
-            for group,path in [('rtl8812au','os_dep/ioctl_cfg80211.c'),('rtl8821ce','os_dep/linux/ioctl_cfg80211.c'),('rtl8821au','os_dep/linux/ioctl_cfg80211.c'),('rtl8821cu','os_dep/linux/ioctl_cfg80211.c'),('rtl88x2bu','os_dep/linux/ioctl_cfg80211.c')]:
-                # Preserve the original body; adapt just its callback signature and data view.
-                edit(group+'/'+path,r'(\bstatic\s+int\s+cfg80211_rtw_change_beacon\s*\([^{};]*?,\s*)struct\s+cfg80211_beacon_data\s*\*\s*(\w+)(\s*\)\s*\{)',lambda m:m[1]+'struct cfg80211_ap_update *zenith_update'+m[3]+'\n\tstruct cfg80211_beacon_data *'+m[2]+' = &zenith_update->beacon;',group in ('rtl8812au','rtl8821ce'))
-                # The pinned Zenith header accepts three args, not the later four-arg variant.
-                edit(group+'/'+path,r'(cfg80211_ch_switch_notify\s*\(\s*adapter->pnetdev\s*,\s*&chdef\s*,\s*0)\s*,\s*0\s*\)',r'\1)',group=='rtl8821ce')
-        
-        if __name__=='__main__':
-            import sys
-            patch(sys.argv[1])
-        PYBLISS21
-        python3 - "$BLISS_EXT_DIR" <<'PYDEADHELPERS'
-        # The related staging driver removed the unused helpers that had uninitialized
-        # pointers. Here the same decision is guarded by actual tracked-source searches.
-        # Keep unrelated code and any actively used helper; never invent a NULL pointer.
+        python3 - "$BLISS_EXT_DIR" <<'PYV24EXACT'
+        # V24: exact patch data produced from the V23 runner's original tracked source.
+        # Check every file's original digest and every Git patch before applying any.
+        import base64
+        import gzip
+        import hashlib
         import pathlib
-        import re
         import subprocess
         import sys
 
-        ROOT = pathlib.Path(sys.argv[1])
-        PACKET_HELPERS = ('pkt_to_recvframe', 'pkt_to_recvmem', 'pkt_to_recvdata')
-        ALL_GROUPS = ('rtl8821au', 'rtl8821ce', 'rtl8821cu', 'rtl88x2bu')
+        root = pathlib.Path(sys.argv[1]).resolve()
+        def digest(data):
+            return hashlib.sha256(data).hexdigest()
 
-        def drop_comments(text):
-            # Preserve strings/characters for conservative reference detection, remove
-            # only actual C comments so mentions in documentation don't block cleanup.
-            token = re.compile(r'/\*[\s\S]*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
-            return token.sub(lambda m: ' ' if m[0].startswith(('/'+'*','//')) else m[0], text)
+        def git(folder, *args, patch=None):
+            subprocess.run(['git', '-C', str(folder), *args], input=patch, check=True)
 
-        def defn(text, name):
-            sig = (
-                r'(?m)^[ \t]*(?:(?:__inline__|__inline|inline|static)[ \t]+){2}'
-                r'(?:union[ \t]+recv_frame|u8|unsigned[ \t]+char|_buffer)[ \t]*\*[ \t]*'
-                + name + r'\s*\([^(){};]*\)\s*\{[^{}]*\}'
-            )
-            matches = list(re.finditer(sig, text))
-            return matches[0] if len(matches) == 1 else None
+        def verify_files(folder, files, phase):
+            for name, hashes in files.items():
+                path = folder / name
+                if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(folder):
+                    raise SystemExit(f'Invalid source file: {path}')
+                actual = digest(path.read_bytes())
+                if actual != hashes[phase]:
+                    raise SystemExit(f'Source digest mismatch: {path} expected {hashes[phase]} got {actual}')
 
-        def no_external_refs(folder, header, names, candidate):
-            pattern = r'\b(?:' + '|'.join(names) + r')\b'
-            if re.search(pattern, drop_comments(candidate)):
-                return False
-            res = subprocess.run(['git', '-C', str(folder), 'grep', '-I', '-l', '-z', '-w', '-E',
-                                  '|'.join(names), '--'], capture_output=True)
-            if res.returncode not in (0,1):
-                raise SystemExit(f'git grep failed: {folder}: {res.stderr!r}')
-            for raw in res.stdout.split(b'\0'):
-                if not raw:
-                    continue
-                p = folder/raw.decode('utf-8', errors='surrogateescape')
-                if p == header:
-                    continue
-                if p.is_symlink() or not p.is_file():
-                    return False
-                if re.search(pattern, drop_comments(p.read_bytes().decode('utf-8', errors='surrogateescape'))):
-                    print(f'{folder.name}: actual reference retained in {p.relative_to(folder)}')
-                    return False
-            return True
+        payload = {
+            "rtl8812au": {
+                "files": {
+                    "core/rtw_ioctl_set.c": [
+                        "fc9b9fb27c7bf3819daa3c2d12c9b72a5de10d4b87515f5c30b8bed6f16f707d",
+                        "5886827eaee9871365431399fe72aacc23418556b03642d8cae861c2607dcafb"
+                    ],
+                    "core/rtw_mlme_ext.c": [
+                        "b7bb345f490d645c20cf69a87aa45d46222da4e0004571c1cd9616d39187e5fb",
+                        "d5ec3067ea8be7bf1b3efdbf55eb08c9f212c8cce12c98473513e584783424b0"
+                    ],
+                    "core/rtw_pwrctrl.c": [
+                        "e8e50154eeda948d4292ffc508a4f194ef03716e1d81b489c0e24e25d433ed8d",
+                        "45fc7c7fd16ab2b48d5c08747bbdf000511548f82489b969221fe99b8e8eef91"
+                    ],
+                    "core/rtw_security.c": [
+                        "eb31db95150179f6bcd48541297e907085f2c9aeef6a49ec5ea4778618bc8299",
+                        "5eb230c5e0ccdeebf73a7fca55b85d2aed8d774ad4d187158020fe902669a90a"
+                    ],
+                    "core/rtw_wlan_util.c": [
+                        "ad8ba1bc29ed43248a675e15f5211c54315d6c3e447d1c2aa84235fefdfab490",
+                        "11250c64c3374a3dc8e6dea99f05deca1e1da93ce519f6697446cfdeabf855a7"
+                    ],
+                    "hal/hal_usb_led.c": [
+                        "34b1cc0fec9c90a6320aec912568690067a6bb30f276f2162f2243fd908de90c",
+                        "779058f44e7135d116c52c0190f0703cbf46f0b2693439372423d47b4eada859"
+                    ],
+                    "hal/odm.c": [
+                        "fe835c13f3683328ab5da024a510d18f1180bb8699174c5c2664c2226d0a314f",
+                        "0201386ec327b17bfb52b9c2cec359e78cabf4bde0174c092df241f3197c6108"
+                    ],
+                    "hal/odm_HWConfig.c": [
+                        "723b1336d0c2a09bb97d4ad7882cf2ac81bb2514313efb86aad7933c44c0281e",
+                        "18832f3a00c8ac9b9d83d73677a496135bdb11b352695040c02fa77215607fd3"
+                    ],
+                    "hal/rtl8812a_hal_init.c": [
+                        "d4d24104e9cdad40053f96b599d77b721d9f6864f7ef31c4842607848f0ea104",
+                        "fc4e70bcf0e183addde67e0cdffc9fe5a5bca24602c7e8bd39ee747837e7cb46"
+                    ],
+                    "hal/rtl8812a_phycfg.c": [
+                        "fde9b3e3e049e3dd9e5f4dbd77e54228e92faeb03da21607caa923b4bce800f9",
+                        "da881927bd47e9c8b82cad771b7e2453ee8c0957c3f054b9b4856b6ac8cacb42"
+                    ],
+                    "hal/rtl8812a_rf6052.c": [
+                        "fd998a1587fbb15634cce611aaee32541f4ba25a7c58b6a81b6e826231639238",
+                        "df98da6bb391800e611800e255459b7fa08512364faf4327b765d0c6e3cce2a0"
+                    ],
+                    "hal/usb_ops_linux.c": [
+                        "92b6eecc8a5e7a94514228081389b951c09c9af5e0b670d41151e0ec220b2f0f",
+                        "4889212b447cb792cf49ec1620c9fd47a134c92ca1d949cd5f38d3f31009584b"
+                    ],
+                    "include/ieee80211.h": [
+                        "11fcfad0eea3d24ad9d58f7692bf5682a358c69d37754aae4ef033f5cb09cdad",
+                        "b03c45e06ef0840cb6a59bb95df62e7b72a7f0868cd828bad0f340c7823d208f"
+                    ],
+                    "include/wlan_bssdef.h": [
+                        "91e41a32761e9d5821e3465f39d5c535d2961a2a085b02a46b1068a335c691b5",
+                        "d169e22bae3f45dff7c737cd4aad692e6cea1c25dcf5358e7c34fef936a1ead6"
+                    ],
+                    "os_dep/ioctl_cfg80211.c": [
+                        "f22698d1606045e62342fc6f3b3b8c85f6d1d502e9bda058be1b755c297b598f",
+                        "582eb1a3b95fc2826a33aa199b1b749b195b5fc895edc64c0a6bba6b99376448"
+                    ]
+                },
+                "patch_b64gzip": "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",
+                "patch_sha256": "311d8c5d9cc198b91624a2035ff3cf079379d836a1e315804340f555d7760356"
+            },
+            "rtl8821au": {
+                "files": {
+                    "core/rtw_mlme_ext.c": [
+                        "b01a5ddac494a9123ab221ca45e436e373244ffc6b5369ba8c34a41d42929911",
+                        "bc882bf498ea83246abd19850a3b6af5d43ba56c4f8d6f2e6b67a99416a8ee37"
+                    ],
+                    "include/rtl8812a_sreset.h": [
+                        "3672d68f9b02f503bfccc54afb3300b796bc755042df738eb379acbc14de2e6d",
+                        "da29f4eb7b9b747759d00839a7494edf7b407907a54482cc8ce820849c9d1788"
+                    ],
+                    "include/rtw_mlme_ext.h": [
+                        "f6464dd92582b23620d03175b712174e712f1e126e9b3ebd0d48b11ec8d1ace5",
+                        "96a2308a1f0dcf5fcc822065488ec9bb8f2c4cc8388face263c63ede0f24b2b4"
+                    ],
+                    "include/rtw_recv.h": [
+                        "ae112a4d1f995b58ce635719b55b3cc612fb89c5731b7d6a91f210f8b4842daa",
+                        "ea7d59b156a02c8b99ceb2b7ce8abc99ac74e0399f418016cccae76ef28d4126"
+                    ],
+                    "os_dep/linux/ioctl_cfg80211.c": [
+                        "f11dc33c1b40c408318d14ddc327c8d05a1d424f6677fc6f8ca6bb2224813d27",
+                        "4eb6952120a6d363387733502ad3a4af209693c3d71a092a862dd1162911e7ad"
+                    ],
+                    "os_dep/linux/os_intfs.c": [
+                        "abf1d8471f7526a531de687304cca8372fb8443a4ee3fc2fbc666a1a24351587",
+                        "5943cc8818843f442932a3dddeee931309af68fda1fb84ac8e6a683aad153deb"
+                    ],
+                    "os_dep/linux/usb_intf.c": [
+                        "2345321a5cb229f35d3e1779259e4b693401174d776d6da1ff200c595c5102cd",
+                        "879251b5204f6e9ea0042edc99ce31713dcbebe6ffae03de29a1757bc9fbc401"
+                    ]
+                },
+                "patch_b64gzip": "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",
+                "patch_sha256": "f1dabefd6ca5bc8e9d24d0a3d8bd23623444e4768372c6fa0591f4cc425264de"
+            },
+            "rtl8821ce": {
+                "files": {
+                    "core/rtw_ap.c": [
+                        "7349f6a3c46e58a524e74b27e5c6dd0f5d6438a23310159dec9c51ae0ce2e32b",
+                        "e653b5b1df93cdc253309f7fc7a7f937b837c3d1cd3ca5f7b1ea4de2e99bbb79"
+                    ],
+                    "core/rtw_mlme_ext.c": [
+                        "a1b45e1b30745c7eba20f39ae9630a08cebb0ed1249a35be48a27ed0075a0a8a",
+                        "c7b053d3abdaf9f207ada8a3c0dcc6b4fcb2fd1707bf12fc25983db6a008e612"
+                    ],
+                    "core/rtw_odm.c": [
+                        "0f6970ed3cda6cba896a3f8914c74f63591809524ad2681b8302e18f4b80dd93",
+                        "58568b0205dcea11e56e1b9026f7a6cf5404246ae5a9b7c1418339f045854c78"
+                    ],
+                    "core/rtw_security.c": [
+                        "d1a8837acc23d385f93aa6a8a8115456bcee61e14e42866a11606664173dddb2",
+                        "fd991bd653a83cd153297a0500a5310412d7882c06bf91e9613ef008c60f434c"
+                    ],
+                    "core/rtw_sta_mgt.c": [
+                        "f522e43c7a01c1256150b91a7bc00f3b40f74828e9bbacfbf336ec0f076107a6",
+                        "2b668f899d6c77f4f9c899a66fda47b446ba1063fec6bdbd2a4b5644572e6de9"
+                    ],
+                    "core/rtw_wlan_util.c": [
+                        "f46f923e88fbc2bf35705ff81d375e874a8028d3b5b995bdcf78b431f4ff540f",
+                        "ed8a031ce35969a70763b205b71dc6dffb084f3c031a6412e95c44bc8a40f636"
+                    ],
+                    "hal/hal_dm.c": [
+                        "279c0261e38f4f3f3570f36c310e6cd3ed11465c8d0d096998515fdb14c9b8d8",
+                        "e90d05126441e92e465c42fab0ac6a688f5ee9c1548f4cace0e7b133a2c4413a"
+                    ],
+                    "hal/hal_mp.c": [
+                        "27d488224773e40c0b1a5cd141f5f1a906ecf698fe68eb8f787e7ffb6122c233",
+                        "81468baefda2ff5a3206dfa1f2b1ddcbcc209f9bf500a99dc8c6740d6df0272f"
+                    ],
+                    "hal/phydm/phydm_ccx.c": [
+                        "b9c506dfcd845d2b283591f3d0ecdeb1269ed1d1bcf2687f433ef95603dc8233",
+                        "f11e614d410e32d6fc996ce23002296f1d22ea3e3cc74eacf0c0102c797a78b7"
+                    ],
+                    "hal/rtl8821c/pci/rtl8821ce_recv.c": [
+                        "48bbd508e9db55789edb524c0492408238ffc511b065dcb6ffa1dedfede9c145",
+                        "cbff1c01d6c6dc45bc5e66a69f4f02510de911bcecc210fa19c9572bf64ca753"
+                    ],
+                    "hal/rtl8821c/pci/rtl8821ce_xmit.c": [
+                        "d51edc934e60b0d81ec200bc23c933ce31c7273873812e1f083ecdee6e1a5a18",
+                        "c786809e500e869e3d5fa7151f68aced75b19ef55d96d76ba7d1fdacaaf4f9b7"
+                    ],
+                    "include/ieee80211.h": [
+                        "0b94167cd6231d90313763a2181734662cb1716979fcdbf9f7fd2445835c409c",
+                        "2580e610c430141220f4febffe70a53d2a3313311c5473a19d589a70d740109e"
+                    ],
+                    "include/rtw_recv.h": [
+                        "a9bc4baa517a4fc5aa095249102e52e87b68dbd776d2f177f69c9c65870be4ca",
+                        "9a19c2f0be59b77a76c0a6d20035ad8df839e7eeeaf9090909598d5f412a21af"
+                    ],
+                    "os_dep/linux/ioctl_cfg80211.c": [
+                        "afae7d3301617fc1ab0aa3c61de6a40f064005e5eaa6795cf7c404a2e4f49889",
+                        "d99984bc63d89ace8c14c39ca41d6532d498e33887eb6f7d06fa9a6a4359d973"
+                    ]
+                },
+                "patch_b64gzip": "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",
+                "patch_sha256": "fc8c589c44e9ce57d7b20b6e0ef0424753764df41961dc067ad3c3bdc832063d"
+            },
+            "rtl8821cu": {
+                "files": {
+                    "core/rtw_mlme_ext.c": [
+                        "49e3bb26c2369d6b706ca5171a1cf8addec7cbc5876d21fc992241c64852942c",
+                        "f631a7b22df694e024fe6c4b5c74134fb263a4407f485a965123f263ff6907e7"
+                    ],
+                    "include/rtw_mlme_ext.h": [
+                        "f6464dd92582b23620d03175b712174e712f1e126e9b3ebd0d48b11ec8d1ace5",
+                        "96a2308a1f0dcf5fcc822065488ec9bb8f2c4cc8388face263c63ede0f24b2b4"
+                    ],
+                    "include/rtw_recv.h": [
+                        "830ae54c55481b8b6bd101f8edea25245d156c615b898296b682ed55b3de2cc5",
+                        "449acadb84f6661b84b43ce21f85366aac9ef686f56356569c0a682a5a4e213b"
+                    ],
+                    "os_dep/linux/ioctl_cfg80211.c": [
+                        "1ebbee7af135a782001d2e2c28b2aeae9a81c4945fbe0ce28f2d1a643f174c5f",
+                        "75f588e46755e96e564ff0b9c19800716570fee90b6a2c4e2da1205d5b1d3644"
+                    ],
+                    "os_dep/linux/os_intfs.c": [
+                        "141296ca08e2120dc60ff8d88a38fe575c39b42d9d9bf1a6109e6a3fa88284cb",
+                        "9c900446f0a0989f2a62ae8e9bc662088c49c23dff65d161378435a4786c69e3"
+                    ],
+                    "os_dep/linux/usb_intf.c": [
+                        "de12c9a48791ae0a2a2db8191dcf2a4ed50b2fed12370c51e047662a128f2f7c",
+                        "f44ed446c08c46edef1ccde4cffeadf506df7cac21d96ed93ca68cc8587a9200"
+                    ]
+                },
+                "patch_b64gzip": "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",
+                "patch_sha256": "291792a5997ebfeac33d8c3621b235e5ee4cea7999322c9487cecc7070ba26e3"
+            },
+            "rtl88x2bu": {
+                "files": {
+                    "core/rtw_mlme_ext.c": [
+                        "ec0ed9bea3ad0975e05346d55c455d5bb2ec01afc78845670e4086120c2e330d",
+                        "c90d956e36e9fdc4787e728ec4b68d17820455f0ffbded571705f8e05b59dae2"
+                    ],
+                    "include/rtw_mlme_ext.h": [
+                        "4ff95fc8935d0b61248f4272a14a0894eab59dfeffc158cc1f0114df2a1f5417",
+                        "32492bdaf0d652dc90d4758cd9c0899ba870fd0bd931389a28f8ea0cb94d93cc"
+                    ],
+                    "include/rtw_recv.h": [
+                        "ae112a4d1f995b58ce635719b55b3cc612fb89c5731b7d6a91f210f8b4842daa",
+                        "ea7d59b156a02c8b99ceb2b7ce8abc99ac74e0399f418016cccae76ef28d4126"
+                    ],
+                    "os_dep/linux/ioctl_cfg80211.c": [
+                        "e692fab1bea40af02524c3a8e94472abd1cebd91109532202dcf7584d99a2d6f",
+                        "1db231ad4a092ae192df4a319462779007dd8add368a947c7e02ad4c05c0e5e9"
+                    ],
+                    "os_dep/linux/os_intfs.c": [
+                        "03e35767da8bbe2e749f5397ba5298c7642d16ff56d8bd8f77e51984173e0626",
+                        "885a5b25ba92a235b3f7a0878c8732b694e7cc35006ae086d54e271cb1e62351"
+                    ],
+                    "os_dep/linux/usb_intf.c": [
+                        "8104fba506bbcc0ea93a1d5d3e28ba4d4e1103fc86af3f75aceb022aab74bae8",
+                        "c40b27ff3067677f17d86bc590db28e105d9356053b457bafca386cebdaa04de"
+                    ]
+                },
+                "patch_b64gzip": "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",
+                "patch_sha256": "aa46e344c0a95edd11104939c281e9cd752367d3c968bd70e8c400e5cec82fad"
+            },
+            "tp_smapi": {
+                "files": {
+                    "thinkpad_ec.c": [
+                        "db8a176813dba21eed670adc4a6fedeb619264023a6dccf6b9569dbfbec6fae9",
+                        "6a9cc895622b747dc2455c648d8c5c44144a341be6ffe03e500884416bb1b26c"
+                    ]
+                },
+                "patch_b64gzip": "H4sIAAAAAAACA42QPW/CMBRF5+RXXGUpkAQCTSlLJSitVAYkhgyVqspybIdYQBzFDyjqn69puvRDKpNlv+tzrp7URYE4XmsCH1Cpq03NJVOiL5B/v/u6kuoNxVhNJsm43xfDfJikKYZJMk5TP47jnwQ/DMNflOkUcXoziW4Rtod7sMRJC+iKwJiuXBe506xwQmb3uaVGV+vOeUqnWkUQprIEUfIGvXbe9f9giFKJDfskmcbJOwejpUu++/AGPcxQqCPMVmJnpNpaUMkJJT8ocKyNkXicI9+7Lqa6IjSqNg3BcXWFh+UCvYEfe869F21de7KkdkxLUM2OpSa11ZZeXnHnjKH31a/tfuk3eF62Ys7GlrNs/tQJFvfLIEKQnVe64hKz6yToRv/nstH1RbnnUXrOfQB6tHgoFgIAAA==",
+                "patch_sha256": "2cb7d8bafdba907d0a55bd057f1c9355d92be050e1d6eae0acf3d82d926c9a7a"
+            }
+        }
 
-        for group in ALL_GROUPS:
-            folder = ROOT/group
-            header = folder/'include/rtw_recv.h'
-            old = header.read_bytes().decode('utf-8', errors='surrogateescape')
-            candidate = old
-            first = defn(candidate, PACKET_HELPERS[0])
-            if first and re.search(r'\bu8\s*\*\s*buf_star\s*;', first[0]) and re.search(
-                r'rxmem_to_recvframe\s*\(\s*\(unsigned char\s*\*\)\s*buf_star\s*\)', first[0]
-            ):
-                trial = candidate
-                for name in PACKET_HELPERS:
-                    m = defn(trial, name)
-                    if m and (name == PACKET_HELPERS[0] or re.search(r'\bpkt_to_recvframe\s*\(',m[0])):
-                        trial = trial[:m.start()] + trial[m.end():]
-                if no_external_refs(folder, header, PACKET_HELPERS, trial):
-                    candidate = trial
-                    print(f'{group}: removed unused uninitialized packet conversion helpers')
-                else:
-                    print(f'{group}: active packet helper reference; retained for source review')
-            # Only CE emitted this second diagnostic. Keep separate proof so a reference
-            # to one helper cannot prevent cleaning the independent unused helper.
-            if group == 'rtl8821ce':
-                name = 'get_rxbuf_desc'
-                m = defn(candidate, name)
-                if m and re.search(r'\b_buffer\s*\*\s*buf_desc\s*;',m[0]) and re.search(r'\breturn\s+buf_desc\s*;',m[0]):
-                    trial = candidate[:m.start()] + candidate[m.end():]
-                    if no_external_refs(folder, header, (name,), trial):
-                        candidate = trial
-                        print(f'{group}: removed unused uninitialized buffer-descriptor helper')
-                    else:
-                        print(f'{group}: active descriptor helper reference; retained for source review')
-            if candidate != old:
-                header.write_bytes(candidate.encode('utf-8', errors='surrogateescape'))
-        PYDEADHELPERS
-        python3 - "$BLISS_EXT_DIR" <<'PYV23DIAGNOSTICS'
-        # Small source corrections tied to exact diagnostics in V21 failure-logs-4.
-        # Skip any differing source; the preflight must then expose the remaining issue.
-        import pathlib
-        import re
-        import subprocess
-        import sys
-        import collections
-        import json
+        validated = []
+        for group, entry in payload.items():
+            folder = (root / group).resolve()
+            if folder.parent != root:
+                raise SystemExit(f'Unexpected driver checkout: {folder}')
+            top = subprocess.check_output(['git', '-C', str(folder), 'rev-parse', '--show-toplevel'], text=True).strip()
+            if pathlib.Path(top).resolve() != folder:
+                raise SystemExit(f'Invalid driver Git root: {folder}')
+            verify_files(folder, entry['files'], 0)
+            patch = gzip.decompress(base64.b64decode(entry['patch_b64gzip'], validate=True))
+            if digest(patch) != entry['patch_sha256']:
+                raise SystemExit(f'Damaged embedded patch: {group}')
+            git(folder, 'apply', '--check', '--whitespace=error-all', '-', patch=patch)
+            validated.append((folder, entry, patch))
+            print(f'{group}: {len(entry["files"])} source file digests and strict patch check PASS', flush=True)
 
-        root = pathlib.Path(sys.argv[1])
-        ROWS = [
-          [
-            "rtl8812au/core/rtw_security.c",
-            1548,
-            "-Wparentheses-equality",
-            "if((pattrib->encrypt==_AES_)){"
-          ],
-          [
-            "rtl8812au/core/rtw_security.c",
-            1918,
-            "-Wparentheses-equality",
-            "if((prxattrib->encrypt==_AES_)){"
-          ],
-          [
-            "rtl8812au/core/rtw_wlan_util.c",
-            1848,
-            "-Wimplicit-fallthrough",
-            "default:"
-          ],
-          [
-            "rtl8812au/core/rtw_wlan_util.c",
-            1891,
-            "-Wimplicit-fallthrough",
-            "default:"
-          ],
-          [
-            "rtl8812au/core/rtw_wlan_util.c",
-            2057,
-            "-Wparentheses-equality",
-            "if ((pmlmeinfo->assoc_AP_vendor == HT_IOT_PEER_RALINK))"
-          ],
-          [
-            "rtl8812au/core/rtw_mlme_ext.c",
-            2405,
-            "-Wimplicit-fallthrough",
-            "default:"
-          ],
-          [
-            "rtl8812au/core/rtw_pwrctrl.c",
-            379,
-            "-Wparentheses-equality",
-            "if ( (pwrpriv->rpwm == pslv)"
-          ],
-          [
-            "rtl8812au/hal/hal_usb_led.c",
-            2096,
-            "-Wimplicit-fallthrough",
-            "default:"
-          ],
-          [
-            "rtl8812au/hal/rtl8812a_hal_init.c",
-            4186,
-            "-Wparentheses-equality",
-            "else if((mode == _HW_STATE_ADHOC_) /*|| (mode == _HW_STATE_AP_)*/)"
-          ],
-          [
-            "rtl8812au/hal/rtl8812a_phycfg.c",
-            2799,
-            "-Wenum-conversion",
-            "limit = PHY_GetPowerLimitValue(pAdapter, pregistrypriv->RegPwrTblSel, (u8)(!bIn24G) ? BAND_ON_5G : BAND_ON_2_4G, BandWidth, (ODM_RF_RADIO_PATH_E)RFPath, Rate, Channel);"
-          ],
-          [
-            "rtl8812au/hal/rtl8812a_rf6052.c",
-            275,
-            "-Wself-assign",
-            "writeVal = writeVal ;"
-          ],
-          [
-            "rtl8812au/hal/usb_ops_linux.c",
-            973,
-            "-Wimplicit-fallthrough",
-            "case -ENOENT:"
-          ],
-          [
-            "rtl8812au/hal/odm_HWConfig.c",
-            758,
-            "-Wmisleading-indentation",
-            "pEntry = pDM_Odm->pODM_StaInfo[pPktinfo->StationID];"
-          ],
-          [
-            "rtl8812au/hal/odm.c",
-            4196,
-            "-Wparentheses-equality",
-            "if ((pregpriv->wifi_spec == 1) )//|| (pmlmeinfo->HT_enable == 0))"
-          ],
-          [
-            "rtl8821au/core/rtw_mlme_ext.c",
-            12676,
-            "-Wparentheses-equality",
-            "if ((padapter->tdlsinfo.link_established == _TRUE)) {"
-          ],
-          [
-            "rtl8821ce/core/rtw_security.c",
-            1578,
-            "-Wparentheses-equality",
-            "if ((pattrib->encrypt == _AES_)) {"
-          ],
-          [
-            "rtl8821ce/core/rtw_security.c",
-            1933,
-            "-Wparentheses-equality",
-            "if ((prxattrib->encrypt == _AES_)) {"
-          ],
-          [
-            "rtl8821ce/core/rtw_wlan_util.c",
-            2833,
-            "-Wimplicit-fallthrough",
-            "default:"
-          ],
-          [
-            "rtl8821ce/core/rtw_wlan_util.c",
-            2870,
-            "-Wimplicit-fallthrough",
-            "default:"
-          ],
-          [
-            "rtl8821ce/core/rtw_sta_mgt.c",
-            379,
-            "-Wtautological-pointer-compare",
-            "if (&psta->lock != NULL)"
-          ],
-          [
-            "rtl8821ce/core/rtw_ap.c",
-            4392,
-            "-Wpointer-bool-conversion",
-            "if (!(ifbmp & BIT(i)) || !dvobj->padapters)"
-          ],
-          [
-            "rtl8821ce/core/rtw_ap.c",
-            4412,
-            "-Wpointer-bool-conversion",
-            "if (!(ifbmp & BIT(i)) || !dvobj->padapters)"
-          ],
-          [
-            "rtl8821ce/core/rtw_odm.c",
-            163,
-            "-Wimplicit-fallthrough",
-            "default:"
-          ],
-          [
-            "rtl8821ce/core/rtw_odm.c",
-            176,
-            "-Wimplicit-fallthrough",
-            "default:"
-          ],
-          [
-            "rtl8821ce/os_dep/linux/ioctl_cfg80211.c",
-            2905,
-            "-Wtautological-pointer-compare",
-            "if (ssids->ssid != NULL"
-          ],
-          [
-            "rtl8821ce/hal/hal_dm.c",
-            493,
-            "-Wparentheses-equality",
-            "if ((pregpriv->wifi_spec == 1)) { /* || (pmlmeinfo->HT_enable == 0)) */"
-          ],
-          [
-            "rtl8821ce/hal/hal_mp.c",
-            184,
-            "-Wparentheses-equality",
-            "if ((u1Channel == 14)) {"
-          ],
-          [
-            "rtl8821ce/hal/phydm/phydm_ccx.c",
-            1401,
-            "-Wenum-conversion",
-            "if (phydm_clm_racing_ctrl(dm, clm_para->clm_lv) == PHYDM_SET_FAIL)"
-          ],
-          [
-            "rtl8821cu/core/rtw_mlme_ext.c",
-            12694,
-            "-Wparentheses-equality",
-            "if ((padapter->tdlsinfo.link_established == _TRUE)) {"
-          ],
-          [
-            "rtl88x2bu/core/rtw_mlme_ext.c",
-            12724,
-            "-Wparentheses-equality",
-            "if ((padapter->tdlsinfo.link_established == _TRUE)) {"
-          ]
-        ]
-
-        def read(p):
-            return p.read_bytes().decode('utf-8', errors='surrogateescape')
-        def write(p,s):
-            p.write_bytes(s.encode('utf-8', errors='surrogateescape'))
-
-        def line_patch(grouped):
-            for name, entries in grouped.items():
-                p = root/name
-                lines = read(p).splitlines(keepends=True)
-                changed = 0
-                for _, number, kind, expected in sorted(entries, key=lambda x:x[1], reverse=True):
-                    i = number-1
-                    if i >= len(lines) or lines[i].strip() != expected:
-                        print(f'{name}:{number}: source context differs; retaining for compile review')
-                        continue
-                    old=lines[i]
-                    indent=old[:len(old)-len(old.lstrip())]
-                    new=old
-                    if kind=='-Wparentheses-equality':
-                        # Only remove redundant grouping around a simple equality;
-                        # preserve the actual comparison, including comments.
-                        new=re.sub(r'(\bif\s*\(\s*)\(\s*([\w.>\-]+\s*==\s*[\w.>\-]+)\s*\)(?=\s*(?:\)|/\*|&&|\|\||$))',r'\1\2',old,count=1)
-                    elif kind=='-Wimplicit-fallthrough' and re.match(r'(?:default\s*:|case .+:)',expected):
-                        # Annotate the observed intentional existing control flow,
-                        # rather than adding a break or changing driver behavior.
-                        new=indent+'fallthrough;\n'+old
-                    elif kind=='-Wself-assign' and re.fullmatch(r'writeVal\s*=\s*writeVal\s*;',expected):
-                        new=indent+'(void)writeVal;\n'
-                    elif kind=='-Wmisleading-indentation' and name.endswith('hal/odm_HWConfig.c'):
-                        # Compiler identifies the earlier if at line 753. Align its
-                        # following independent statement with that line.
-                        prev=lines[752]
-                        if prev.strip()=='if (pPktinfo->StationID == 0xFF)':
-                            new=prev[:len(prev)-len(prev.lstrip())]+old.lstrip()
-                    elif kind=='-Wenum-conversion' and name.endswith('rtl8812a_phycfg.c'):
-                        new=old.replace('(ODM_RF_RADIO_PATH_E)RFPath','(RF_PATH)RFPath')
-                    elif kind=='-Wtautological-pointer-compare' and expected=='if (&psta->lock != NULL)':
-                        new=old.replace('&psta->lock != NULL','psta != NULL')
-                    elif kind=='-Wpointer-bool-conversion' and expected=='if (!(ifbmp & BIT(i)) || !dvobj->padapters)':
-                        new=old.replace(' || !dvobj->padapters','')
-                    elif kind=='-Wtautological-pointer-compare' and expected=='if (ssids->ssid != NULL':
-                        if i+1 < len(lines) and re.match(r'^\s*&&\s*',lines[i+1]):
-                            first=indent+'if ('
-                            new=first+re.sub(r'^\s*&&\s*','',lines[i+1])
-                            lines[i+1]=''
-                    if new!=old:
-                        lines[i]=new
-                        changed+=1
-                        print(f'{name}:{number}: {kind} source correction')
-                    else:
-                        print(f'{name}:{number}: no context-safe edit for {kind}; diagnostic retained')
-                if changed:
-                    write(p,''.join(lines))
-
-        by_file=collections.defaultdict(list)
-        for row in ROWS: by_file[row[0]].append(row)
-        line_patch(by_file)
-
-        # The DMI table contains compile-time literals, is read-only at the call site,
-        # and must not occupy ~1.7 KB on the kernel stack.
-        p = root/'tp_smapi/thinkpad_ec.c'
-        s = read(p)
-        m = re.search(r'(?m)^static\s+int\s+__init\s+check_dmi_for_ec\s*\(\s*void\s*\)\s*\{',s)
-        if m:
-            a=s.find('dmi_check_system(tp_whitelist)',m.end())
-            before=s[m.end():a] if a>=0 else ''
-            # Match the local table only within this function's initial declaration area.
-            if 0<=a-m.end()<6000:
-                pattern=r'(?m)^(\s*)struct\s+dmi_system_id\s+tp_whitelist\s*\[\s*\]\s*=\s*\{'
-                # Require the observed const-input DMI call and one initializer.
-                sub,n=re.subn(pattern,r'\1static const struct dmi_system_id tp_whitelist[] = {',before)
-                if n==1:
-                    write(p,s[:m.end()]+sub+s[a:])
-                    print('tp_smapi: constant DMI whitelist moved from stack to static storage')
-                else:
-                    print('tp_smapi: DMI table declaration differs; retained for review')
-        else:
-            print('tp_smapi: DMI function shape differs; retained for review')
-
-        # Variable-length information elements and crypto payloads have trailing arrays.
-        # Preserve old sizeof/offset for one-element IE placeholders with a true flexible
-        # view over a one-byte union; zero-length tails already have sizeof 0.
-        # Never modify the actual fixed-size RtOutPipe array or unrelated fields.
-        def member_size_used(folder, member):
-            res=subprocess.run(['git','-C',str(folder),'grep','-I','-n','-E',
-                r'sizeof[[:space:]]*\([^;]*(->|\.)'+member+r'[[:space:]]*\)'],
-                capture_output=True,text=True)
-            if res.returncode not in (0,1):
-                raise SystemExit(f'git grep failed for {folder}: {res.stderr}')
-            # A conservative false positive just postpones the patch.
-            return res.returncode==0
-
-        for group in ('rtl8812au','rtl8821au','rtl8821ce','rtl8821cu','rtl88x2bu'):
-            folder=root/group
-            p=folder/'include/ieee80211.h'
-            s=read(p)
-            for member in ('data','key'):
-                pat=r'(?m)^([ \t]*u8[ \t]+'+member+r')\[0\](;[ \t]*)(?=\r?\n[ \t]*\})'
-                matches=list(re.finditer(pat,s))
-                if len(matches)==1 and not member_size_used(folder,member):
-                    s=re.sub(pat,r'\1[]\2',s,count=1)
-                    print(f'{group}: converted trailing zero-length {member} to flexible payload')
-                elif matches:
-                    print(f'{group}: {member} flexible conversion requires source review')
-            write(p,s)
-
-        def one_element_ie(group, rel):
-            folder=root/group
-            p=folder/rel
-            s=read(p)
-            pat=r'(?m)^([ \t]*)(u8|UCHAR|uint8)[ \t]+data\[1\];[ \t]*(?=\r?\n[ \t]*\})'
-            matches=list(re.finditer(pat,s))
-            if len(matches)!=1 or member_size_used(folder,'data'):
-                print(f'{group}: legacy IE layout not uniquely proven; retained for review')
-                return
-            m=matches[0]
-            prefix=s[max(0,m.start()-650):m.start()]
-            if not re.search(r'\b(?:ElementID|id)\s*;',prefix) or not re.search(r'\b(?:Length|len)\s*;',prefix):
-                print(f'{group}: IE length/id layout differs; retained for review')
-                return
-            indent,typ=m[1],m[2]
-            # Keep non-kernel source layout exactly as it was; no ABI change to sizeof
-            # the outer structure or payload start in the kernel layout.
-            replacement=('#ifdef __KERNEL__\n'+indent+'union {\n'+indent+'\t'+typ+
-                ' zenith_data_legacy_size[1];\n'+indent+'\tDECLARE_FLEX_ARRAY('+typ+', data);\n'+
-                indent+'};\n#else\n'+m[0].rstrip()+'\n#endif')
-            s=s[:m.start()]+replacement+s[m.end():]
-            if '#include <linux/stddef.h>' not in s:
-                s='#ifdef __KERNEL__\n#include <linux/stddef.h>\n#endif\n'+s
-            write(p,s)
-            print(f'{group}: length-delimited IE tail uses a layout-preserving flexible-array union')
-        for group in ('rtl8812au','rtl8821au','rtl8821ce','rtl8821cu','rtl88x2bu'):
-            one_element_ie(group,'include/wlan_bssdef.h')
-        one_element_ie('broadcom-wl','src/include/bcmutils.h')
-        PYV23DIAGNOSTICS
+        for folder, entry, patch in validated:
+            git(folder, 'apply', '--whitespace=error-all', '-', patch=patch)
+            verify_files(folder, entry['files'], 1)
+            git(folder, 'diff', '--check')
+            print(f'{folder.name}: patched source digests and whitespace check PASS', flush=True)
+        print('All exact source patches applied and verified.', flush=True)
+        PYV24EXACT
         for group in "${groups[@]}"; do
           if [[ "$(git -C "$group" rev-parse --show-toplevel)" == "$BLISS_EXT_DIR/$group" ]]; then
             git -C "$group" diff --check
             git -C "$group" diff > "$BLISS_EXT_STAGE/$group-source-fixes.patch"
           fi
         done
-        echo "Applied guarded V23 API, unused-helper, storage/layout and diagnostic source corrections; strict warning audit enabled."
+        echo "Applied source-verified V24 patches; strict warning audit enabled."
         ZENITH_AUDIT_STAGE_BODY_20261223
         set +e
         bash --noprofile --norc -e -o pipefail "$stage_script" 2>&1 | tee "$LOG_DIR/bliss-external-source.log"
@@ -3588,7 +3418,7 @@ jobs:
       if: ${{ success() && (github.event_name != 'workflow_dispatch' || (!inputs.source_only && inputs.preflight_only)) }}
       uses: actions/upload-artifact@v4
       with:
-        name: zenith-preflight-v23-${{ github.run_number }}
+        name: zenith-preflight-v24-${{ github.run_number }}
         path: |
           build-logs/
           bliss-external-staging/groups.txt
@@ -3603,7 +3433,7 @@ jobs:
       if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_only }}
       uses: actions/upload-artifact@v4
       with:
-        name: zenith-external-source-v23-${{ github.run_number }}
+        name: zenith-external-source-v24-${{ github.run_number }}
         path: |
           build-logs/bliss-external-source.log
           bliss-external-staging/source-commits.txt
@@ -3615,7 +3445,7 @@ jobs:
       if: ${{ failure() }}
       uses: actions/upload-artifact@v4
       with:
-        name: zenith-6.9-v23-failure-logs-${{ github.run_number }}
+        name: zenith-6.9-v24-failure-logs-${{ github.run_number }}
         path: |
           build-logs/
           bliss-external-staging/source-commits.txt
